@@ -1239,6 +1239,20 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
+#if defined(GGML_VEC_DOT_Q4_0_4ROWS)
+                if (type == GGML_TYPE_Q4_0 && !params->use_ref && num_rows_per_vec_dot == 1 && src1->type == GGML_TYPE_F32 && ne11 > 1) {
+                    const int64_t ir0_stop = MIN(iir0 + blck_0, ir0_end);
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 4 <= ir0_stop; ir0 += 4) {
+                        ggml_vec_dot_q4_0_q8_0_4rows(ne00, &dst_col[ir0], src0_row + ir0 * nb01, nb01, src1_col);
+                    }
+                    for (; ir0 < ir0_stop; ++ir0) {
+                        vec_dot(ne00, &dst_col[ir0], 0, src0_row + ir0 * nb01, 0, src1_col, 0, 1);
+                    }
+                    continue;
+                }
+#endif
+
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
