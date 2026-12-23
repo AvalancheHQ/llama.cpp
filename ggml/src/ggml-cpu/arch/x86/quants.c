@@ -4106,3 +4106,57 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+#if defined(__AVX2__)
+static inline __m128 hsum_4x_m256(__m256 r0, __m256 r1, __m256 r2, __m256 r3) {
+    __m128 q0 = _mm_add_ps(_mm256_castps256_ps128(r0), _mm256_extractf128_ps(r0, 1));
+    __m128 q1 = _mm_add_ps(_mm256_castps256_ps128(r1), _mm256_extractf128_ps(r1, 1));
+    __m128 q2 = _mm_add_ps(_mm256_castps256_ps128(r2), _mm256_extractf128_ps(r2, 1));
+    __m128 q3 = _mm_add_ps(_mm256_castps256_ps128(r3), _mm256_extractf128_ps(r3, 1));
+
+    _MM_TRANSPOSE4_PS(q0, q1, q2, q3);
+    return _mm_add_ps(_mm_add_ps(q0, q2), _mm_add_ps(q1, q3));
+}
+
+void ggml_vec_dot_q4_0_q8_0_4rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+
+    const block_q4_0 * GGML_RESTRICT x0 = (const block_q4_0 *) vx;
+    const block_q4_0 * GGML_RESTRICT x1 = (const block_q4_0 *) ((const char *) vx + 1 * bx);
+    const block_q4_0 * GGML_RESTRICT x2 = (const block_q4_0 *) ((const char *) vx + 2 * bx);
+    const block_q4_0 * GGML_RESTRICT x3 = (const block_q4_0 *) ((const char *) vx + 3 * bx);
+    const block_q8_0 * GGML_RESTRICT y  = (const block_q8_0 *) vy;
+
+    const __m256i off = _mm256_set1_epi8(8);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float   dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        const __m256i qy = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+#if defined(__AVXVNNIINT8__)
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256 q0 = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(zero, _mm256_sub_epi8(bytes_from_nibbles_32(x0[ib].qs), off), qy));
+        const __m256 q1 = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(zero, _mm256_sub_epi8(bytes_from_nibbles_32(x1[ib].qs), off), qy));
+        const __m256 q2 = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(zero, _mm256_sub_epi8(bytes_from_nibbles_32(x2[ib].qs), off), qy));
+        const __m256 q3 = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(zero, _mm256_sub_epi8(bytes_from_nibbles_32(x3[ib].qs), off), qy));
+#else
+        const __m256i ay = _mm256_sign_epi8(qy, qy);
+        const __m256 q0 = mul_sum_us8_pairs_float(ay, _mm256_sign_epi8(_mm256_sub_epi8(bytes_from_nibbles_32(x0[ib].qs), off), qy));
+        const __m256 q1 = mul_sum_us8_pairs_float(ay, _mm256_sign_epi8(_mm256_sub_epi8(bytes_from_nibbles_32(x1[ib].qs), off), qy));
+        const __m256 q2 = mul_sum_us8_pairs_float(ay, _mm256_sign_epi8(_mm256_sub_epi8(bytes_from_nibbles_32(x2[ib].qs), off), qy));
+        const __m256 q3 = mul_sum_us8_pairs_float(ay, _mm256_sign_epi8(_mm256_sub_epi8(bytes_from_nibbles_32(x3[ib].qs), off), qy));
+#endif
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x0[ib].d) * dy), q0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x1[ib].d) * dy), q1, acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x2[ib].d) * dy), q2, acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x3[ib].d) * dy), q3, acc3);
+    }
+
+    _mm_storeu_ps(s, hsum_4x_m256(acc0, acc1, acc2, acc3));
+}
+#endif
