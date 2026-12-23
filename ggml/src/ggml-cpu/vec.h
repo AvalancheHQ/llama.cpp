@@ -69,6 +69,12 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 //
 
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+#define GGML_VEC_DOT_F32_4ROWS 1
+void ggml_vec_dot_f32_4rows(int n, float * GGML_RESTRICT s, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y);
+#define GGML_VEC_DOT_F32_8ROWS 1
+void ggml_vec_dot_f32_8rows(int n, float * GGML_RESTRICT s, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y);
+#endif
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
 
