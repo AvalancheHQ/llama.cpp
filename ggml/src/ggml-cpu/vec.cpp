@@ -136,6 +136,150 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+#if defined(GGML_VEC_DOT_F32_4ROWS)
+static inline __m128 ggml_hsum_4x_m512(__m512 r0, __m512 r1, __m512 r2, __m512 r3) {
+    const __m256 h0 = _mm256_add_ps(_mm512_castps512_ps256(r0), _mm512_extractf32x8_ps(r0, 1));
+    const __m256 h1 = _mm256_add_ps(_mm512_castps512_ps256(r1), _mm512_extractf32x8_ps(r1, 1));
+    const __m256 h2 = _mm256_add_ps(_mm512_castps512_ps256(r2), _mm512_extractf32x8_ps(r2, 1));
+    const __m256 h3 = _mm256_add_ps(_mm512_castps512_ps256(r3), _mm512_extractf32x8_ps(r3, 1));
+
+    __m128 q0 = _mm_add_ps(_mm256_castps256_ps128(h0), _mm256_extractf128_ps(h0, 1));
+    __m128 q1 = _mm_add_ps(_mm256_castps256_ps128(h1), _mm256_extractf128_ps(h1, 1));
+    __m128 q2 = _mm_add_ps(_mm256_castps256_ps128(h2), _mm256_extractf128_ps(h2, 1));
+    __m128 q3 = _mm_add_ps(_mm256_castps256_ps128(h3), _mm256_extractf128_ps(h3, 1));
+
+    _MM_TRANSPOSE4_PS(q0, q1, q2, q3);
+    return _mm_add_ps(_mm_add_ps(q0, q1), _mm_add_ps(q2, q3));
+}
+
+void ggml_vec_dot_f32_4rows(int n, float * GGML_RESTRICT s, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y) {
+    const float * GGML_RESTRICT x0 = x;
+    const float * GGML_RESTRICT x1 = (const float *) ((const char *) x + 1 * bx);
+    const float * GGML_RESTRICT x2 = (const float *) ((const char *) x + 2 * bx);
+    const float * GGML_RESTRICT x3 = (const float *) ((const char *) x + 3 * bx);
+
+    int64_t i = 0;
+
+    __m512 s00 = _mm512_setzero_ps();
+    __m512 s01 = _mm512_setzero_ps();
+    __m512 s10 = _mm512_setzero_ps();
+    __m512 s11 = _mm512_setzero_ps();
+    __m512 s20 = _mm512_setzero_ps();
+    __m512 s21 = _mm512_setzero_ps();
+    __m512 s30 = _mm512_setzero_ps();
+    __m512 s31 = _mm512_setzero_ps();
+
+    for (; i + 32 <= n; i += 32) {
+        const __m512 y0 = _mm512_loadu_ps(y + i);
+        const __m512 y1 = _mm512_loadu_ps(y + i + 16);
+        s00 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i),      y0, s00);
+        s01 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i + 16), y1, s01);
+        s10 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i),      y0, s10);
+        s11 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i + 16), y1, s11);
+        s20 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i),      y0, s20);
+        s21 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i + 16), y1, s21);
+        s30 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i),      y0, s30);
+        s31 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i + 16), y1, s31);
+    }
+    if (i + 16 <= n) {
+        const __m512 y0 = _mm512_loadu_ps(y + i);
+        s00 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i), y0, s00);
+        s10 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i), y0, s10);
+        s20 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i), y0, s20);
+        s30 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i), y0, s30);
+        i += 16;
+    }
+
+    const __m512 r0 = _mm512_add_ps(s00, s01);
+    const __m512 r1 = _mm512_add_ps(s10, s11);
+    const __m512 r2 = _mm512_add_ps(s20, s21);
+    const __m512 r3 = _mm512_add_ps(s30, s31);
+
+    _mm_storeu_ps(s, ggml_hsum_4x_m512(r0, r1, r2, r3));
+
+    for (; i < n; ++i) {
+        const float yi = y[i];
+        s[0] += x0[i] * yi;
+        s[1] += x1[i] * yi;
+        s[2] += x2[i] * yi;
+        s[3] += x3[i] * yi;
+    }
+}
+#endif
+
+#if defined(GGML_VEC_DOT_F32_8ROWS)
+void ggml_vec_dot_f32_8rows(int n, float * GGML_RESTRICT s, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y) {
+    const float * GGML_RESTRICT x0 = x;
+    const float * GGML_RESTRICT x1 = (const float *) ((const char *) x + 1 * bx);
+    const float * GGML_RESTRICT x2 = (const float *) ((const char *) x + 2 * bx);
+    const float * GGML_RESTRICT x3 = (const float *) ((const char *) x + 3 * bx);
+    const float * GGML_RESTRICT x4 = (const float *) ((const char *) x + 4 * bx);
+    const float * GGML_RESTRICT x5 = (const float *) ((const char *) x + 5 * bx);
+    const float * GGML_RESTRICT x6 = (const float *) ((const char *) x + 6 * bx);
+    const float * GGML_RESTRICT x7 = (const float *) ((const char *) x + 7 * bx);
+
+    __m512 s00 = _mm512_setzero_ps(), s01 = _mm512_setzero_ps();
+    __m512 s10 = _mm512_setzero_ps(), s11 = _mm512_setzero_ps();
+    __m512 s20 = _mm512_setzero_ps(), s21 = _mm512_setzero_ps();
+    __m512 s30 = _mm512_setzero_ps(), s31 = _mm512_setzero_ps();
+    __m512 s40 = _mm512_setzero_ps(), s41 = _mm512_setzero_ps();
+    __m512 s50 = _mm512_setzero_ps(), s51 = _mm512_setzero_ps();
+    __m512 s60 = _mm512_setzero_ps(), s61 = _mm512_setzero_ps();
+    __m512 s70 = _mm512_setzero_ps(), s71 = _mm512_setzero_ps();
+
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 y0 = _mm512_loadu_ps(y + i);
+        const __m512 y1 = _mm512_loadu_ps(y + i + 16);
+        s00 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i),      y0, s00);
+        s01 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i + 16), y1, s01);
+        s10 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i),      y0, s10);
+        s11 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i + 16), y1, s11);
+        s20 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i),      y0, s20);
+        s21 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i + 16), y1, s21);
+        s30 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i),      y0, s30);
+        s31 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i + 16), y1, s31);
+        s40 = _mm512_fmadd_ps(_mm512_loadu_ps(x4 + i),      y0, s40);
+        s41 = _mm512_fmadd_ps(_mm512_loadu_ps(x4 + i + 16), y1, s41);
+        s50 = _mm512_fmadd_ps(_mm512_loadu_ps(x5 + i),      y0, s50);
+        s51 = _mm512_fmadd_ps(_mm512_loadu_ps(x5 + i + 16), y1, s51);
+        s60 = _mm512_fmadd_ps(_mm512_loadu_ps(x6 + i),      y0, s60);
+        s61 = _mm512_fmadd_ps(_mm512_loadu_ps(x6 + i + 16), y1, s61);
+        s70 = _mm512_fmadd_ps(_mm512_loadu_ps(x7 + i),      y0, s70);
+        s71 = _mm512_fmadd_ps(_mm512_loadu_ps(x7 + i + 16), y1, s71);
+    }
+    if (i + 16 <= n) {
+        const __m512 y0 = _mm512_loadu_ps(y + i);
+        s00 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i), y0, s00);
+        s10 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i), y0, s10);
+        s20 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i), y0, s20);
+        s30 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i), y0, s30);
+        s40 = _mm512_fmadd_ps(_mm512_loadu_ps(x4 + i), y0, s40);
+        s50 = _mm512_fmadd_ps(_mm512_loadu_ps(x5 + i), y0, s50);
+        s60 = _mm512_fmadd_ps(_mm512_loadu_ps(x6 + i), y0, s60);
+        s70 = _mm512_fmadd_ps(_mm512_loadu_ps(x7 + i), y0, s70);
+        i += 16;
+    }
+
+    _mm_storeu_ps(s,     ggml_hsum_4x_m512(_mm512_add_ps(s00, s01), _mm512_add_ps(s10, s11),
+                                           _mm512_add_ps(s20, s21), _mm512_add_ps(s30, s31)));
+    _mm_storeu_ps(s + 4, ggml_hsum_4x_m512(_mm512_add_ps(s40, s41), _mm512_add_ps(s50, s51),
+                                           _mm512_add_ps(s60, s61), _mm512_add_ps(s70, s71)));
+
+    for (; i < n; ++i) {
+        const float yi = y[i];
+        s[0] += x0[i] * yi;
+        s[1] += x1[i] * yi;
+        s[2] += x2[i] * yi;
+        s[3] += x3[i] * yi;
+        s[4] += x4[i] * yi;
+        s[5] += x5[i] * yi;
+        s[6] += x6[i] * yi;
+        s[7] += x7[i] * yi;
+    }
+}
+#endif
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
