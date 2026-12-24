@@ -3019,6 +3019,125 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
+// Graph allocation can reuse part of an input buffer for a later output.
+static bool ggml_cpu_overlaps(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const uintptr_t pa = (uintptr_t) a->data;
+    const uintptr_t pb = (uintptr_t) b->data;
+    return pa <= pb ? pb - pa < ggml_nbytes(a) : pa - pb < ggml_nbytes(b);
+}
+
+static void ggml_compute_forward_attention_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * kq_mm,
+        struct ggml_tensor * sm_node,
+        struct ggml_tensor * kqv_mm,
+        struct ggml_tensor * cont_dst) {
+
+    const struct ggml_tensor * K     = kq_mm->src[0];
+    const struct ggml_tensor * Q     = kq_mm->src[1];
+    const struct ggml_tensor * V     = kqv_mm->src[0];
+    const struct ggml_tensor * mask  = sm_node->src[1];
+    const struct ggml_tensor * sinks = sm_node->src[2];
+
+    const int64_t dk     = K->ne[0];
+    const int64_t kv_len = K->ne[1];
+    const int64_t dv     = V->ne[1];
+    const int64_t n_head = Q->ne[2];
+    const int64_t n_bat  = Q->ne[3];
+
+    const int64_t r2_k = n_head / K->ne[2];
+    const int64_t r3_k = n_bat  / K->ne[3];
+    const int64_t r2_v = n_head / V->ne[2];
+    const int64_t r3_v = n_bat  / V->ne[3];
+
+    const int64_t nrows     = n_head * n_bat;
+    const int     n_workers = params->nth;
+    const int     ith       = params->ith;
+
+    float scale    = 1.0f;
+    float max_bias = 0.0f;
+    memcpy(&scale,    (const float *)sm_node->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *)sm_node->op_params + 1, sizeof(float));
+
+    uint32_t n_head_log2 = 1;
+    float m0 = 1.0f;
+    float m1 = 1.0f;
+    if (max_bias > 0.0f) {
+        n_head_log2 = 1u << (uint32_t)floor(log2((double)n_head));
+        m0 = powf(2.0f, -(max_bias)        / n_head_log2);
+        m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+    }
+
+    const bool use_f16_mask = (mask != NULL && mask->type == GGML_TYPE_F16);
+    const int64_t m_ne2 = mask ? mask->ne[2] : 1;
+    const int64_t m_ne3 = mask ? mask->ne[3] : 1;
+    const size_t  m_nb2 = mask ? mask->nb[2] : 0;
+    const size_t  m_nb3 = mask ? mask->nb[3] : 0;
+
+    const float * sk = sinks ? (const float *)sinks->data : NULL;
+
+    // Reuse the padded row already reserved for this worker by SOFT_MAX.
+    float * wp = (float *) params->wdata + (kv_len + CACHE_LINE_SIZE_F32) * ith;
+
+    const int64_t row_start = (nrows * ith) / n_workers;
+    const int64_t row_end   = (nrows * (ith + 1)) / n_workers;
+
+    for (int64_t row = row_start; row < row_end; ++row) {
+        const int64_t i3 = row / n_head;
+        const int64_t i2 = row % n_head;
+
+        const float * q_ptr = (const float *)((const char *)Q->data + i2 * Q->nb[2] + i3 * Q->nb[3]);
+        const char  * k_base = (const char *)K->data + (i2 / r2_k) * K->nb[2] + (i3 / r3_k) * K->nb[3];
+        const char  * v_base = (const char *)V->data + (i2 / r2_v) * V->nb[2] + (i3 / r3_v) * V->nb[3];
+        float       * dst_ptr = cont_dst
+            ? ((float *)cont_dst->data + row * dv)
+            : (float *)((char *)kqv_mm->data + i2 * kqv_mm->nb[2] + i3 * kqv_mm->nb[3]);
+
+        const float slope = (max_bias > 0.0f)
+            ? ((uint32_t)i2 < n_head_log2 ? powf(m0, (float)(i2 + 1)) : powf(m1, (float)(2 * ((uint32_t)i2 - n_head_log2) + 1)))
+            : 1.0f;
+
+        const char * mp_base = mask
+            ? ((const char *)mask->data + (i2 % m_ne2) * m_nb2 + (i3 % m_ne3) * m_nb3)
+            : NULL;
+
+        // 1. K @ q * scale + slope * mask, tracking row max in one pass
+        float max_val = -INFINITY;
+        for (int64_t ik = 0; ik < kv_len; ++ik) {
+            float dot = 0.0f;
+            ggml_vec_dot_f32((int)dk, &dot, 0, (const float *)(k_base + ik * K->nb[1]), 0, q_ptr, 0, 1);
+            float v = dot * scale;
+            if (mp_base) {
+                if (use_f16_mask) {
+                    v += slope * GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *)mp_base)[ik]);
+                } else {
+                    v += slope * ((const float *)mp_base)[ik];
+                }
+            }
+            wp[ik] = v;
+            if (v > max_val) {
+                max_val = v;
+            }
+        }
+
+        // 2. In-place softmax in the worker's score row
+        if (sk) {
+            max_val = MAX(max_val, sk[i2]);
+        }
+
+        ggml_float sum = ggml_vec_soft_max_f32((int)kv_len, wp, wp, max_val);
+        if (sk) {
+            sum += (ggml_float)expf(sk[i2] - max_val);
+        }
+        ggml_vec_scale_f32((int)kv_len, wp, (float)(1.0 / sum));
+
+        // 3. V @ wp -> dst_ptr
+        for (int64_t id = 0; id < dv; ++id) {
+            ggml_vec_dot_f32((int)kv_len, dst_ptr + id, 0, (const float *)(v_base + id * V->nb[1]), 0, wp, 0, 1);
+        }
+    }
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3034,6 +3153,84 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    // Single-query decode only: leave batched attention to the matrix kernels.
+    if (node->op == GGML_OP_MUL_MAT && node->src[1]->ne[1] == 1) {
+        // Fused F32 Attention: MUL_MAT(K, Q) -> SOFT_MAX -> MUL_MAT(V, KQ) [-> PERMUTE(0,2,1,3) -> CONT]
+        const enum ggml_op attn_ops5[] = { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT };
+        const enum ggml_op attn_ops3[] = { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+        const int attn_out5 = node_n + 4;
+        const int attn_out3 = node_n + 2;
+        struct ggml_tensor * cont_dst = NULL;
+        bool attn_match = false;
+        if (ggml_can_fuse_subgraph(cgraph, node_n, 5, attn_ops5, &attn_out5, 1)) {
+            struct ggml_tensor * kqv_mm = cgraph->nodes[node_n + 2];
+            struct ggml_tensor * perm   = cgraph->nodes[node_n + 3];
+            struct ggml_tensor * cont   = cgraph->nodes[node_n + 4];
+            if (perm->view_src == kqv_mm && perm->view_offs == 0 &&
+                perm->ne[0] == kqv_mm->ne[0] && perm->ne[1] == kqv_mm->ne[2] &&
+                perm->ne[2] == kqv_mm->ne[1] && perm->ne[3] == kqv_mm->ne[3] &&
+                perm->nb[0] == kqv_mm->nb[0] && perm->nb[1] == kqv_mm->nb[2] &&
+                perm->nb[2] == kqv_mm->nb[1] && perm->nb[3] == kqv_mm->nb[3] &&
+                cont->src[0] == perm &&
+                cont->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(cont) &&
+                ggml_nelements(cont) == ggml_nelements(perm)) {
+                cont_dst   = cont;
+                attn_match = true;
+            }
+        }
+        if (!attn_match && ggml_can_fuse_subgraph(cgraph, node_n, 3, attn_ops3, &attn_out3, 1)) {
+            attn_match = true;
+        }
+        if (attn_match) {
+            struct ggml_tensor * kq_mm   = cgraph->nodes[node_n + 0];
+            struct ggml_tensor * sm_node = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * kqv_mm  = cgraph->nodes[node_n + 2];
+
+            const struct ggml_tensor * K    = kq_mm->src[0];
+            const struct ggml_tensor * Q    = kq_mm->src[1];
+            const struct ggml_tensor * V    = kqv_mm->src[0];
+            const struct ggml_tensor * mask = sm_node->src[1];
+            const struct ggml_tensor * sinks = sm_node->src[2];
+            const struct ggml_tensor * out_t = cont_dst ? cont_dst : kqv_mm;
+
+            if (sm_node->src[0] == kq_mm &&
+                kqv_mm->src[1]  == sm_node &&
+                !ggml_is_empty(K) && !ggml_is_empty(kq_mm) && !ggml_is_empty(kqv_mm) &&
+                K->type == GGML_TYPE_F32 && Q->type == GGML_TYPE_F32 && V->type == GGML_TYPE_F32 &&
+                kq_mm->type == GGML_TYPE_F32 && sm_node->type == GGML_TYPE_F32 && kqv_mm->type == GGML_TYPE_F32 &&
+                K->nb[0] == sizeof(float) && Q->nb[0] == sizeof(float) && V->nb[0] == sizeof(float) &&
+                kqv_mm->nb[0] == sizeof(float) &&
+                kqv_mm->nb[0] <= kqv_mm->nb[1] && kqv_mm->nb[1] <= kqv_mm->nb[2] && kqv_mm->nb[2] <= kqv_mm->nb[3] &&
+                ggml_are_same_shape(kq_mm, sm_node) &&
+                V->ne[0] == K->ne[1] &&
+                (mask == NULL || ((mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16) &&
+                                  mask->nb[0] == ggml_type_size(mask->type) &&
+                                  mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1])) &&
+                V != kq_mm && V != sm_node && mask != kq_mm && sinks != kq_mm &&
+                !ggml_cpu_overlaps(out_t, K) && !ggml_cpu_overlaps(out_t, Q) && !ggml_cpu_overlaps(out_t, V) &&
+                (!mask  || !ggml_cpu_overlaps(out_t, mask)) &&
+                (!sinks || !ggml_cpu_overlaps(out_t, sinks)) &&
+                ggml_get_op_params_i32(kq_mm, 1)  != GGML_HINT_SRC0_IS_HADAMARD &&
+                ggml_get_op_params_i32(kqv_mm, 1) != GGML_HINT_SRC0_IS_HADAMARD) {
+
+                const int64_t kv_len    = K->ne[1];
+                const int64_t nrows     = Q->ne[2] * Q->ne[3];
+                const int     n_workers = params->nth;
+                const size_t  need_ws   = ((size_t)kv_len + CACHE_LINE_SIZE_F32) * sizeof(float) * (size_t)n_workers;
+                size_t extra_ws = 0;
+
+                // Keep matmul parallelism when there are fewer head rows than workers.
+                if (nrows >= n_workers && params->wsize >= need_ws &&
+                    !ggml_cpu_extra_work_size(params->nth, kq_mm,  &extra_ws) &&
+                    !ggml_cpu_extra_work_size(params->nth, kqv_mm, &extra_ws)) {
+                    ggml_compute_forward_attention_fused(params, kq_mm, sm_node, kqv_mm, cont_dst);
+                    return cont_dst ? 4 : 2;
+                }
+            }
+        }
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
