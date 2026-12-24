@@ -1209,8 +1209,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     float tmp[32];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        const int64_t ir1_stop = MIN(iir1 + blck_1, ir1_end);
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
+            const int64_t ir0_stop = MIN(iir0 + blck_0, ir0_end);
+            for (int64_t ir1 = iir1; ir1 < ir1_stop; ) {
                 const int64_t i13 = (ir1 / (ne12 * ne1));
                 const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
                 const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
@@ -1235,17 +1237,32 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
 
-                //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
-                //}
+#if defined(GGML_VEC_DOT_Q4_K_2X4)
+                if (type == GGML_TYPE_Q4_K && !params->use_ref && num_rows_per_vec_dot == 1 && ir1 + 4 <= ir1_stop && i11 + 4 <= ne11) {
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 2 <= ir0_stop; ir0 += 2) {
+                        ggml_vec_dot_q4_K_q8_K_2x4(ne00, &dst_col[ir0], nb1, src0_row + ir0 * nb01, nb01, src1_col, src1_col_stride);
+                    }
+                    for (; ir0 < ir0_stop; ++ir0) {
+                        for (int c = 0; c < 4; ++c) {
+                            float * dst_c = (float *)((char *)dst_col + c * nb1);
+                            vec_dot(ne00, &dst_c[ir0], 0, src0_row + ir0 * nb01, 0, src1_col + c * src1_col_stride, 0, 1);
+                        }
+                    }
+                    ir1 += 4;
+                    continue;
+                }
+#endif
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
+                for (int64_t ir0 = iir0; ir0 < ir0_stop; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
                 for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
-                    memcpy(&dst_col[iir0 + cn * nb1 / nb0], tmp + (cn * 16), (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float));
+                    memcpy(&dst_col[iir0 + cn * nb1 / nb0], tmp + (cn * 16), (ir0_stop - iir0) * sizeof(float));
                 }
+
+                ir1 += num_rows_per_vec_dot;
             }
         }
     }
