@@ -136,6 +136,244 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+#if defined(__AVX512F__)
+static inline __m128 ggml_avx512_hsum4_ps(__m512 v0, __m512 v1, __m512 v2, __m512 v3) {
+    __m256 a0 = _mm256_add_ps(_mm512_castps512_ps256(v0), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v0), 1)));
+    __m256 a1 = _mm256_add_ps(_mm512_castps512_ps256(v1), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v1), 1)));
+    __m256 a2 = _mm256_add_ps(_mm512_castps512_ps256(v2), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v2), 1)));
+    __m256 a3 = _mm256_add_ps(_mm512_castps512_ps256(v3), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v3), 1)));
+
+    __m128 b0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 b1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 b2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 b3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+
+    _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+    return _mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3));
+}
+
+void ggml_vec_dot_f32_4x4_avx512(
+        int n,
+        float * GGML_RESTRICT dst, size_t dst_stride,
+        const float * GGML_RESTRICT x, size_t x_stride,
+        const float * GGML_RESTRICT y, size_t y_stride) {
+    const float * GGML_RESTRICT x0 = (const float *) ((const char *) x + 0 * x_stride);
+    const float * GGML_RESTRICT x1 = (const float *) ((const char *) x + 1 * x_stride);
+    const float * GGML_RESTRICT x2 = (const float *) ((const char *) x + 2 * x_stride);
+    const float * GGML_RESTRICT x3 = (const float *) ((const char *) x + 3 * x_stride);
+
+    const float * GGML_RESTRICT y0 = (const float *) ((const char *) y + 0 * y_stride);
+    const float * GGML_RESTRICT y1 = (const float *) ((const char *) y + 1 * y_stride);
+    const float * GGML_RESTRICT y2 = (const float *) ((const char *) y + 2 * y_stride);
+    const float * GGML_RESTRICT y3 = (const float *) ((const char *) y + 3 * y_stride);
+
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+
+    int64_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        __m512 vx0 = _mm512_loadu_ps(x0 + i);
+        __m512 vx1 = _mm512_loadu_ps(x1 + i);
+        __m512 vx2 = _mm512_loadu_ps(x2 + i);
+        __m512 vx3 = _mm512_loadu_ps(x3 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        // Keep shared operands in registers instead of folding repeated loads into the FMAs.
+        __asm__("" : "+v"(vx0), "+v"(vx1), "+v"(vx2), "+v"(vx3));
+#endif
+
+        __m512 vy0 = _mm512_loadu_ps(y0 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy0));
+#endif
+        c00 = _mm512_fmadd_ps(vx0, vy0, c00);
+        c10 = _mm512_fmadd_ps(vx1, vy0, c10);
+        c20 = _mm512_fmadd_ps(vx2, vy0, c20);
+        c30 = _mm512_fmadd_ps(vx3, vy0, c30);
+
+        __m512 vy1 = _mm512_loadu_ps(y1 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy1));
+#endif
+        c01 = _mm512_fmadd_ps(vx0, vy1, c01);
+        c11 = _mm512_fmadd_ps(vx1, vy1, c11);
+        c21 = _mm512_fmadd_ps(vx2, vy1, c21);
+        c31 = _mm512_fmadd_ps(vx3, vy1, c31);
+
+        __m512 vy2 = _mm512_loadu_ps(y2 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy2));
+#endif
+        c02 = _mm512_fmadd_ps(vx0, vy2, c02);
+        c12 = _mm512_fmadd_ps(vx1, vy2, c12);
+        c22 = _mm512_fmadd_ps(vx2, vy2, c22);
+        c32 = _mm512_fmadd_ps(vx3, vy2, c32);
+
+        __m512 vy3 = _mm512_loadu_ps(y3 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy3));
+#endif
+        c03 = _mm512_fmadd_ps(vx0, vy3, c03);
+        c13 = _mm512_fmadd_ps(vx1, vy3, c13);
+        c23 = _mm512_fmadd_ps(vx2, vy3, c23);
+        c33 = _mm512_fmadd_ps(vx3, vy3, c33);
+    }
+
+    if (i < n) {
+        const __mmask16 mask = (__mmask16) ((1u << (n - i)) - 1u);
+        const __m512 vy0 = _mm512_maskz_loadu_ps(mask, y0 + i);
+        const __m512 vy1 = _mm512_maskz_loadu_ps(mask, y1 + i);
+        const __m512 vy2 = _mm512_maskz_loadu_ps(mask, y2 + i);
+        const __m512 vy3 = _mm512_maskz_loadu_ps(mask, y3 + i);
+
+        const __m512 vx0 = _mm512_maskz_loadu_ps(mask, x0 + i);
+        c00 = _mm512_fmadd_ps(vx0, vy0, c00);
+        c01 = _mm512_fmadd_ps(vx0, vy1, c01);
+        c02 = _mm512_fmadd_ps(vx0, vy2, c02);
+        c03 = _mm512_fmadd_ps(vx0, vy3, c03);
+
+        const __m512 vx1 = _mm512_maskz_loadu_ps(mask, x1 + i);
+        c10 = _mm512_fmadd_ps(vx1, vy0, c10);
+        c11 = _mm512_fmadd_ps(vx1, vy1, c11);
+        c12 = _mm512_fmadd_ps(vx1, vy2, c12);
+        c13 = _mm512_fmadd_ps(vx1, vy3, c13);
+
+        const __m512 vx2 = _mm512_maskz_loadu_ps(mask, x2 + i);
+        c20 = _mm512_fmadd_ps(vx2, vy0, c20);
+        c21 = _mm512_fmadd_ps(vx2, vy1, c21);
+        c22 = _mm512_fmadd_ps(vx2, vy2, c22);
+        c23 = _mm512_fmadd_ps(vx2, vy3, c23);
+
+        const __m512 vx3 = _mm512_maskz_loadu_ps(mask, x3 + i);
+        c30 = _mm512_fmadd_ps(vx3, vy0, c30);
+        c31 = _mm512_fmadd_ps(vx3, vy1, c31);
+        c32 = _mm512_fmadd_ps(vx3, vy2, c32);
+        c33 = _mm512_fmadd_ps(vx3, vy3, c33);
+    }
+
+    _mm_storeu_ps((float *) ((char *) dst + 0 * dst_stride), ggml_avx512_hsum4_ps(c00, c10, c20, c30));
+    _mm_storeu_ps((float *) ((char *) dst + 1 * dst_stride), ggml_avx512_hsum4_ps(c01, c11, c21, c31));
+    _mm_storeu_ps((float *) ((char *) dst + 2 * dst_stride), ggml_avx512_hsum4_ps(c02, c12, c22, c32));
+    _mm_storeu_ps((float *) ((char *) dst + 3 * dst_stride), ggml_avx512_hsum4_ps(c03, c13, c23, c33));
+}
+
+void ggml_vec_dot_f32_4x6_avx512(
+        int n,
+        float * GGML_RESTRICT dst, size_t dst_stride,
+        const float * GGML_RESTRICT x, size_t x_stride,
+        const float * GGML_RESTRICT y, size_t y_stride) {
+    const float * GGML_RESTRICT x0 = (const float *) ((const char *) x + 0 * x_stride);
+    const float * GGML_RESTRICT x1 = (const float *) ((const char *) x + 1 * x_stride);
+    const float * GGML_RESTRICT x2 = (const float *) ((const char *) x + 2 * x_stride);
+    const float * GGML_RESTRICT x3 = (const float *) ((const char *) x + 3 * x_stride);
+
+    const float * GGML_RESTRICT y0 = (const float *) ((const char *) y + 0 * y_stride);
+    const float * GGML_RESTRICT y1 = (const float *) ((const char *) y + 1 * y_stride);
+    const float * GGML_RESTRICT y2 = (const float *) ((const char *) y + 2 * y_stride);
+    const float * GGML_RESTRICT y3 = (const float *) ((const char *) y + 3 * y_stride);
+    const float * GGML_RESTRICT y4 = (const float *) ((const char *) y + 4 * y_stride);
+    const float * GGML_RESTRICT y5 = (const float *) ((const char *) y + 5 * y_stride);
+
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps(), c04 = _mm512_setzero_ps(), c05 = _mm512_setzero_ps();
+    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps(), c14 = _mm512_setzero_ps(), c15 = _mm512_setzero_ps();
+    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps(), c24 = _mm512_setzero_ps(), c25 = _mm512_setzero_ps();
+    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps(), c34 = _mm512_setzero_ps(), c35 = _mm512_setzero_ps();
+
+    int64_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        __m512 vx0 = _mm512_loadu_ps(x0 + i);
+        __m512 vx1 = _mm512_loadu_ps(x1 + i);
+        __m512 vx2 = _mm512_loadu_ps(x2 + i);
+        __m512 vx3 = _mm512_loadu_ps(x3 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        // Keep shared operands in registers instead of folding repeated loads into the FMAs.
+        __asm__("" : "+v"(vx0), "+v"(vx1), "+v"(vx2), "+v"(vx3));
+#endif
+
+        __m512 vy0 = _mm512_loadu_ps(y0 + i);
+        __m512 vy1 = _mm512_loadu_ps(y1 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy0), "+v"(vy1));
+#endif
+        c00 = _mm512_fmadd_ps(vx0, vy0, c00);
+        c10 = _mm512_fmadd_ps(vx1, vy0, c10);
+        c20 = _mm512_fmadd_ps(vx2, vy0, c20);
+        c30 = _mm512_fmadd_ps(vx3, vy0, c30);
+
+        __m512 vy2 = _mm512_loadu_ps(y2 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy2));
+#endif
+        c01 = _mm512_fmadd_ps(vx0, vy1, c01);
+        c11 = _mm512_fmadd_ps(vx1, vy1, c11);
+        c21 = _mm512_fmadd_ps(vx2, vy1, c21);
+        c31 = _mm512_fmadd_ps(vx3, vy1, c31);
+
+        __m512 vy3 = _mm512_loadu_ps(y3 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy3));
+#endif
+        c02 = _mm512_fmadd_ps(vx0, vy2, c02);
+        c12 = _mm512_fmadd_ps(vx1, vy2, c12);
+        c22 = _mm512_fmadd_ps(vx2, vy2, c22);
+        c32 = _mm512_fmadd_ps(vx3, vy2, c32);
+
+        __m512 vy4 = _mm512_loadu_ps(y4 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy4));
+#endif
+        c03 = _mm512_fmadd_ps(vx0, vy3, c03);
+        c13 = _mm512_fmadd_ps(vx1, vy3, c13);
+        c23 = _mm512_fmadd_ps(vx2, vy3, c23);
+        c33 = _mm512_fmadd_ps(vx3, vy3, c33);
+
+        __m512 vy5 = _mm512_loadu_ps(y5 + i);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+v"(vy5));
+#endif
+        c04 = _mm512_fmadd_ps(vx0, vy4, c04);
+        c14 = _mm512_fmadd_ps(vx1, vy4, c14);
+        c24 = _mm512_fmadd_ps(vx2, vy4, c24);
+        c34 = _mm512_fmadd_ps(vx3, vy4, c34);
+
+        c05 = _mm512_fmadd_ps(vx0, vy5, c05);
+        c15 = _mm512_fmadd_ps(vx1, vy5, c15);
+        c25 = _mm512_fmadd_ps(vx2, vy5, c25);
+        c35 = _mm512_fmadd_ps(vx3, vy5, c35);
+    }
+
+    if (i < n) {
+        const __mmask16 mask = (__mmask16) ((1u << (n - i)) - 1u);
+        const __m512 vx0 = _mm512_maskz_loadu_ps(mask, x0 + i);
+        const __m512 vx1 = _mm512_maskz_loadu_ps(mask, x1 + i);
+        const __m512 vx2 = _mm512_maskz_loadu_ps(mask, x2 + i);
+        const __m512 vx3 = _mm512_maskz_loadu_ps(mask, x3 + i);
+
+        __m512 vy;
+        vy = _mm512_maskz_loadu_ps(mask, y0 + i);
+        c00 = _mm512_fmadd_ps(vx0, vy, c00); c10 = _mm512_fmadd_ps(vx1, vy, c10); c20 = _mm512_fmadd_ps(vx2, vy, c20); c30 = _mm512_fmadd_ps(vx3, vy, c30);
+        vy = _mm512_maskz_loadu_ps(mask, y1 + i);
+        c01 = _mm512_fmadd_ps(vx0, vy, c01); c11 = _mm512_fmadd_ps(vx1, vy, c11); c21 = _mm512_fmadd_ps(vx2, vy, c21); c31 = _mm512_fmadd_ps(vx3, vy, c31);
+        vy = _mm512_maskz_loadu_ps(mask, y2 + i);
+        c02 = _mm512_fmadd_ps(vx0, vy, c02); c12 = _mm512_fmadd_ps(vx1, vy, c12); c22 = _mm512_fmadd_ps(vx2, vy, c22); c32 = _mm512_fmadd_ps(vx3, vy, c32);
+        vy = _mm512_maskz_loadu_ps(mask, y3 + i);
+        c03 = _mm512_fmadd_ps(vx0, vy, c03); c13 = _mm512_fmadd_ps(vx1, vy, c13); c23 = _mm512_fmadd_ps(vx2, vy, c23); c33 = _mm512_fmadd_ps(vx3, vy, c33);
+        vy = _mm512_maskz_loadu_ps(mask, y4 + i);
+        c04 = _mm512_fmadd_ps(vx0, vy, c04); c14 = _mm512_fmadd_ps(vx1, vy, c14); c24 = _mm512_fmadd_ps(vx2, vy, c24); c34 = _mm512_fmadd_ps(vx3, vy, c34);
+        vy = _mm512_maskz_loadu_ps(mask, y5 + i);
+        c05 = _mm512_fmadd_ps(vx0, vy, c05); c15 = _mm512_fmadd_ps(vx1, vy, c15); c25 = _mm512_fmadd_ps(vx2, vy, c25); c35 = _mm512_fmadd_ps(vx3, vy, c35);
+    }
+
+    _mm_storeu_ps((float *) ((char *) dst + 0 * dst_stride), ggml_avx512_hsum4_ps(c00, c10, c20, c30));
+    _mm_storeu_ps((float *) ((char *) dst + 1 * dst_stride), ggml_avx512_hsum4_ps(c01, c11, c21, c31));
+    _mm_storeu_ps((float *) ((char *) dst + 2 * dst_stride), ggml_avx512_hsum4_ps(c02, c12, c22, c32));
+    _mm_storeu_ps((float *) ((char *) dst + 3 * dst_stride), ggml_avx512_hsum4_ps(c03, c13, c23, c33));
+    _mm_storeu_ps((float *) ((char *) dst + 4 * dst_stride), ggml_avx512_hsum4_ps(c04, c14, c24, c34));
+    _mm_storeu_ps((float *) ((char *) dst + 5 * dst_stride), ggml_avx512_hsum4_ps(c05, c15, c25, c35));
+}
+#endif
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);

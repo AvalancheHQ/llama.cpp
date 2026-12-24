@@ -1208,6 +1208,51 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
+#if defined(__AVX512F__)
+    if (!params->use_ref && type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && num_rows_per_vec_dot == 1 &&
+        ne11 >= 4 && ir1_end - ir1_start >= 4 && ir0_end - ir0_start >= 4) {
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
+            const int64_t i13 = (ir1 / (ne12 * ne1));
+            const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+            const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+
+            const int64_t i03 = i13 / r3;
+            const int64_t i02 = i12 / r2;
+
+            const char * src0_row = (const char *) src0->data + (i02 * nb02 + i03 * nb03);
+            const char * src1_col = (const char *) wdata +
+                (src1_cont
+                    ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                    : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+            float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+
+            // Stay within both the worker's chunk and the current batch slice.
+            const int64_t remaining = MIN(ir1_end - ir1, ne11 - i11);
+            const int width = remaining >= 6 ? 6 : remaining >= 4 ? 4 : 1;
+            int64_t ir0 = ir0_start;
+            if (width > 1) {
+                for (; ir0 + 4 <= ir0_end; ir0 += 4) {
+                    const float * x = (const float *) (src0_row + ir0 * nb01);
+                    const float * y = (const float *) src1_col;
+                    if (width == 6) {
+                        ggml_vec_dot_f32_4x6_avx512(ne00, dst_col + ir0, nb1, x, nb01, y, src1_col_stride);
+                    } else {
+                        ggml_vec_dot_f32_4x4_avx512(ne00, dst_col + ir0, nb1, x, nb01, y, src1_col_stride);
+                    }
+                }
+            }
+            for (; ir0 < ir0_end; ++ir0) {
+                for (int c = 0; c < width; ++c) {
+                    vec_dot(ne00, (float *) ((char *) dst_col + c * nb1) + ir0, 0,
+                            src0_row + ir0 * nb01, 0, src1_col + c * src1_col_stride, 0, 1);
+                }
+            }
+            ir1 += width;
+        }
+        return;
+    }
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
